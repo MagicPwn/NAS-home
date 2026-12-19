@@ -89,9 +89,14 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request) {
 	includeHidden := r.URL.Query().Get("include_hidden") == "true"
 	reachableFilter := r.URL.Query().Get("reachable")
 	sortBy := r.URL.Query().Get("sort")
-	result := services[:0]
+	settings, err := s.Store.GetSettings(r.Context())
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "settings unavailable"})
+		return
+	}
+	result := make([]store.Service, 0, len(services))
 	for _, service := range services {
-		haystack := strings.ToLower(strings.Join([]string{service.Name, service.ContainerName, service.Image, service.ComposeService}, " "))
+		haystack := strings.ToLower(strings.Join([]string{service.Name, service.ContainerName, service.Image, service.ComposeService, service.ComposeProject, service.PageTitle, service.Description, service.Group}, " "))
 		if query != "" && !strings.Contains(haystack, query) {
 			continue
 		}
@@ -107,6 +112,7 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request) {
 		if state == "stopped" && service.Running {
 			continue
 		}
+		service = s.withMockIP(service, settings.MockIPs[service.ServiceType])
 		isReachable := service.Reachability == "reachable" || service.Reachability == "responding-authenticated" || service.Reachability == "responding-error"
 		if reachableFilter == "true" && !isReachable {
 			continue
@@ -114,7 +120,7 @@ func (s *Server) services(w http.ResponseWriter, r *http.Request) {
 		if reachableFilter == "false" && isReachable {
 			continue
 		}
-		result = append(result, s.decorateService(service))
+		result = append(result, service)
 	}
 	sort.SliceStable(result, func(i, j int) bool {
 		switch sortBy {
@@ -206,7 +212,7 @@ func (s *Server) override(w http.ResponseWriter, r *http.Request, key string) {
 			writeJSON(w, 400, map[string]string{"error": "invalid override payload"})
 			return
 		}
-		if incoming.URL != nil {
+		if incoming.URL != nil && *incoming.URL != "" {
 			if _, err := links.ValidateExplicitURL(*incoming.URL); err != nil {
 				writeJSON(w, 400, map[string]string{"error": "invalid URL"})
 				return
@@ -259,6 +265,9 @@ func mergeOverride(dst *store.Override, src store.Override) {
 	}
 	if src.URL != nil {
 		dst.URL = src.URL
+		if *src.URL == "" {
+			dst.URL = nil
+		}
 	}
 	if src.Hidden != nil {
 		dst.Hidden = src.Hidden

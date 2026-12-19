@@ -50,7 +50,9 @@ func (s *Server) navigation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range tabs {
-		tabs[i] = s.decorateCustomTab(r.Context(), tabs[i])
+		for j, link := range tabs[i].Links {
+			tabs[i].Links[j] = customLinkWithHost(link, settings.MockIPs[tabs[i].ID])
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": settings, "customTabs": tabs})
 }
@@ -403,16 +405,15 @@ func (s *Server) tabSkipsProbe(ctx context.Context, tabID string) bool {
 	return err == nil && isLocalhostMockHost(mockIP)
 }
 
-func (s *Server) decorateCustomTab(ctx context.Context, tab store.CustomTab) store.CustomTab {
-	for i := range tab.Links {
-		tab.Links[i] = s.decorateCustomLink(ctx, tab.Links[i])
-	}
-	return tab
-}
-
 func (s *Server) decorateCustomLink(ctx context.Context, link store.CustomLink) store.CustomLink {
 	mockIP, err := s.Store.GetTabMockIP(ctx, link.TabID)
-	if err != nil || strings.TrimSpace(mockIP) == "" {
+	if err != nil {
+		return link
+	}
+	return customLinkWithHost(link, mockIP)
+}
+func customLinkWithHost(link store.CustomLink, mockIP string) store.CustomLink {
+	if strings.TrimSpace(mockIP) == "" {
 		return link
 	}
 	link.OriginalURL = link.URL
@@ -440,7 +441,14 @@ func timePtr(value time.Time) *time.Time { return &value }
 
 func (s *Server) decorateService(service store.Service) store.Service {
 	mockIP, err := s.Store.GetTabMockIP(context.Background(), service.ServiceType)
-	if err != nil || mockIP == "" {
+	if err != nil {
+		return service
+	}
+	return s.withMockIP(service, mockIP)
+}
+
+func (s *Server) withMockIP(service store.Service, mockIP string) store.Service {
+	if mockIP == "" {
 		return service
 	}
 	publicHost := s.Reconciler.Config.PublicHost
@@ -448,7 +456,7 @@ func (s *Server) decorateService(service store.Service) store.Service {
 	var serviceLinks []links.Link
 	if len(service.Links) > 0 && string(service.Links) != "null" && json.Unmarshal(service.Links, &serviceLinks) == nil {
 		for i := range serviceLinks {
-			if serviceLinks[i].Source == links.SourcePublishedPort {
+			if serviceLinks[i].Source == links.SourcePublishedPort && !serviceLinks[i].LocalOnly && serviceLinks[i].URL != "" {
 				serviceLinks[i].URL = replacePublicHost(serviceLinks[i].URL, publicHost, mockIP)
 				if localhostMode {
 					serviceLinks[i].Reachability = links.ReachabilityNotChecked
@@ -456,6 +464,10 @@ func (s *Server) decorateService(service store.Service) store.Service {
 			}
 		}
 		service.Links, _ = json.Marshal(serviceLinks)
+	}
+	// Only published ports inherit a tab's jump host.
+	if service.LinkSource != string(links.SourcePublishedPort) || service.LocalOnly {
+		return service
 	}
 	service.PrimaryURL = replacePublicHost(service.PrimaryURL, publicHost, mockIP)
 	if localhostMode {
@@ -483,7 +495,7 @@ func replacePublicHost(raw, publicHost, mockIP string) string {
 	}
 	port := u.Port()
 	if port == "" {
-		u.Host = mockIP
+		u.Host = hostWithoutPort(mockIP)
 	} else {
 		u.Host = net.JoinHostPort(mockIP, port)
 	}
@@ -501,7 +513,14 @@ func replaceLinkHost(raw, host string) string {
 	if port := u.Port(); port != "" {
 		u.Host = net.JoinHostPort(host, port)
 	} else {
-		u.Host = host
+		u.Host = hostWithoutPort(host)
 	}
 	return u.String()
+}
+
+func hostWithoutPort(host string) string {
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
 }

@@ -72,13 +72,30 @@ func (s *Store) ListCustomTabs(ctx context.Context) ([]CustomTab, error) {
 		}
 		tab.CreatedAt = parseStoredTime(created)
 		tab.UpdatedAt = parseStoredTime(updated)
-		tab.Links, err = s.listCustomLinks(ctx, tab.ID)
-		if err != nil {
-			return nil, err
-		}
+		tab.Links = []CustomLink{}
 		tabs = append(tabs, tab)
 	}
-	return tabs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(tabs) == 0 {
+		return tabs, nil
+	}
+	// Fetch the whole navigation tree in two queries, independent of tab count.
+	byID := make(map[string]int, len(tabs))
+	for i, tab := range tabs {
+		byID[tab.ID] = i
+	}
+	links, err := s.listCustomLinks(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	for _, link := range links {
+		if i, ok := byID[link.TabID]; ok {
+			tabs[i].Links = append(tabs[i].Links, link)
+		}
+	}
+	return tabs, nil
 }
 
 func (s *Store) GetCustomTab(ctx context.Context, id string) (CustomTab, error) {
@@ -136,7 +153,7 @@ func (s *Store) DeleteCustomTab(ctx context.Context, id string) error {
 }
 
 func (s *Store) listCustomLinks(ctx context.Context, tabID string) ([]CustomLink, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,tab_id,url,name,description,icon,icon_url,page_title,reachability,last_probe_at,last_probe_status,last_error,sort_order,created_at,updated_at FROM custom_links WHERE tab_id=? ORDER BY sort_order,name,id`, tabID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,tab_id,url,name,description,icon,icon_url,page_title,reachability,last_probe_at,last_probe_status,last_error,sort_order,created_at,updated_at FROM custom_links WHERE ?='' OR tab_id=? ORDER BY tab_id,sort_order,name,id`, tabID, tabID)
 	if err != nil {
 		return nil, err
 	}

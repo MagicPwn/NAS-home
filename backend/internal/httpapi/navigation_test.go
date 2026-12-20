@@ -2,6 +2,10 @@ package httpapi
 
 import (
 	"testing"
+
+	"nas-home/backend/internal/config"
+	"nas-home/backend/internal/reconcile"
+	"nas-home/backend/internal/store"
 )
 
 func TestReplacePublicHostOnlyRewritesConfiguredFrontendHost(t *testing.T) {
@@ -41,5 +45,36 @@ func TestNormalizeMockHostAllowsLocalhostAndRejectsArbitraryHostname(t *testing.
 	}
 	if _, err := normalizeMockHost("example.com"); err == nil {
 		t.Fatal("arbitrary hostname accepted as mock host")
+	}
+}
+
+func TestMockIPOnlyAffectsPublishedPorts(t *testing.T) {
+	server := Server{Reconciler: &reconcile.Reconciler{Config: config.Config{PublicHost: "nas.test"}}}
+	for _, source := range []string{"manual", "label", "published-port"} {
+		original := "http://nas.test:8080"
+		s := server.withMockIP(store.Service{LinkSource: source, PrimaryURL: original, Reachability: "reachable", PrimaryLink: map[string]any{"url": original}}, "localhost")
+		want, status := original, "reachable"
+		if source == "published-port" {
+			want, status = "http://localhost:8080", "not-checked"
+		}
+		if s.PrimaryURL != want || s.PrimaryLink["url"] != want || s.Reachability != status {
+			t.Fatalf("%s: %+v", source, s)
+		}
+	}
+}
+func TestClearManualURLPreservesOtherFields(t *testing.T) {
+	url, name, empty := "https://nas.test", "Media", ""
+	o := store.Override{URL: &url, Name: &name}
+	mergeOverride(&o, store.Override{URL: &empty})
+	if o.URL != nil || *o.Name != name {
+		t.Fatalf("override=%+v", o)
+	}
+}
+
+func TestNavigationUsesTabHost(t *testing.T) {
+	original := "https://example.com/docs?q=1"
+	link := customLinkWithHost(store.CustomLink{URL: original}, "2001:db8::1")
+	if link.URL != "https://[2001:db8::1]/docs?q=1" || link.OriginalURL != original {
+		t.Fatalf("link=%+v", link)
 	}
 }

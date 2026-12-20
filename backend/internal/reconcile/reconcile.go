@@ -18,14 +18,7 @@ import (
 	"nas-home/backend/internal/store"
 )
 
-type cachedProbe struct {
-	At           time.Time
-	Status       string
-	Title        string
-	IconURL      string
-	Reachability links.Reachability
-	Error        string
-}
+type probeKey struct{ url, target string }
 
 type Reconciler struct {
 	Config      config.Config
@@ -33,7 +26,8 @@ type Reconciler struct {
 	Store       *store.Store
 	Prober      *probe.Prober
 	mu          sync.Mutex
-	probeCache  map[string]cachedProbe
+	statusMu    sync.RWMutex
+	probeCache  map[probeKey]store.ProbeRecord
 	probeMu     sync.Mutex
 	probeSem    chan struct{}
 	LastSuccess time.Time
@@ -56,7 +50,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	defer cancel()
 	containers, err := r.Docker.ListContainers(runCtx)
 	if err != nil {
-		r.LastError = err.Error()
+		r.setStatus(err.Error(), false)
 		_ = r.Store.MarkStale(ctx, "Docker API unavailable")
 		return err
 	}
@@ -64,10 +58,15 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		r.Prober = probe.New(r.Config.ProbeTimeout)
 	}
 	if r.probeCache == nil {
-		r.probeCache = make(map[string]cachedProbe)
+		r.probeCache = make(map[probeKey]store.ProbeRecord)
 	}
 	if r.probeSem == nil {
 		r.probeSem = make(chan struct{}, 8)
+	}
+	for key, record := range r.probeCache {
+		if time.Since(record.At) >= 30*time.Second {
+			delete(r.probeCache, key)
+		}
 	}
 	inspectSem := make(chan struct{}, 8)
 	results := make(chan discoverResult, len(containers))
@@ -97,7 +96,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		return services[i].Name < services[j].Name
 	})
 	if err := r.Store.UpsertServices(ctx, services); err != nil {
-		r.LastError = err.Error()
+		r.setStatus(err.Error(), false)
 		return err
 	}
 	seen := make(map[string]bool, len(services))
@@ -106,15 +105,15 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 	if complete {
 		if err := r.Store.PruneServices(ctx, keysOf(services)); err != nil {
-			r.LastError = err.Error()
+			r.setStatus(err.Error(), false)
 			return err
 		}
-		r.LastError = ""
+		r.setStatus("", true)
 	} else {
-		r.LastError = "one or more container inspections failed"
+		r.setStatus("one or more container inspections failed", true)
 		_ = r.Store.MarkUnseenStale(ctx, seen, "container inspection unavailable")
 	}
-	r.LastSuccess = time.Now().UTC()
+
 	return nil
 }
 
@@ -149,11 +148,22 @@ func (r *Reconciler) discoverContainer(ctx context.Context, id string, inspectSe
 	for i, p := range ports {
 		published[i] = links.PublishedPort{HostIP: p.HostIP, HostPort: p.HostPort, ContainerPort: p.ContainerPort, Protocol: p.Protocol}
 	}
-	resolved := links.Resolve(links.ResolveInput{PublicHost: r.Config.PublicHost, PublicScheme: r.Config.PublicScheme, PublishedPorts: published, LabelURL: labels["nas.home.url"]})
+
 	probeRecords := make([]store.ProbeRecord, 0)
 	serviceType := defaultServiceType(ports)
 	serviceKey := dockerclient.StableServiceKey(metadata)
-	override, _ := r.Store.GetOverride(ctx, serviceKey)
+	override, err := r.Store.GetOverride(ctx, serviceKey)
+	if err != nil && !store.IsNotFound(err) {
+		return store.Service{}, false
+	}
+	labelURL := labels["nas.home.url"]
+	if override.URL != nil {
+		labelURL = ""
+	}
+	resolved := links.Resolve(links.ResolveInput{PublicHost: r.Config.PublicHost, PublicScheme: r.Config.PublicScheme, PublishedPorts: published, LabelURL: labelURL})
+	if override.URL != nil || resolved.InvalidReason != "" {
+		resolved.Links = nil
+	}
 	if override.ServiceType != nil {
 		if *override.ServiceType == "backend" {
 			serviceType = "backend"
@@ -182,37 +192,74 @@ func (r *Reconciler) discoverContainer(ctx context.Context, id string, inspectSe
 		name = dockerclient.CleanContainerName(inspect.Name)
 	}
 	order, _ := strconv.Atoi(strings.TrimSpace(labels["nas.home.order"]))
-	service := store.Service{ServiceKey: serviceKey, Name: name, PageTitle: primaryPageTitle(resolved.Primary), ServiceType: serviceType, ContainerName: dockerclient.CleanContainerName(inspect.Name), Image: inspect.Config.Image, ComposeProject: labels["com.docker.compose.project"], ComposeService: labels["com.docker.compose.service"], ContainerState: normalizedState(inspect.State.Status, inspect.State.Restarting), Running: inspect.State.Running, Paused: inspect.State.Paused, Hidden: !dockerclient.IsEnabled(labels), Group: labels["nas.home.group"], Description: labels["nas.home.description"], Icon: labels["nas.home.icon"], Order: order, PrimaryURL: primaryURL(resolved.Primary), PrimaryLink: primaryPayload(resolved.Primary), Links: linksJSON, PublishedPorts: portsJSON, LinkSource: primarySource(resolved.Primary), Reachability: string(resolved.Reachability), LocalOnly: resolved.Primary != nil && resolved.Primary.LocalOnly, LastSeenAt: time.Now().UTC(), Stale: false}
+	service := store.Service{
+		ServiceKey:     serviceKey,
+		Name:           name,
+		PageTitle:      primaryPageTitle(resolved.Primary),
+		ServiceType:    serviceType,
+		ContainerName:  dockerclient.CleanContainerName(inspect.Name),
+		Image:          inspect.Config.Image,
+		ComposeProject: labels["com.docker.compose.project"],
+		ComposeService: labels["com.docker.compose.service"],
+		ContainerState: normalizedState(inspect.State.Status, inspect.State.Restarting),
+		Running:        inspect.State.Running,
+		Paused:         inspect.State.Paused,
+		Hidden:         !dockerclient.IsEnabled(labels),
+		Group:          labels["nas.home.group"],
+		Description:    labels["nas.home.description"],
+		Icon:           labels["nas.home.icon"],
+		Order:          order,
+		PrimaryURL:     primaryURL(resolved.Primary),
+		PrimaryLink:    primaryPayload(resolved.Primary),
+		Links:          linksJSON,
+		PublishedPorts: portsJSON,
+		LinkSource:     primarySource(resolved.Primary),
+		Reachability:   string(resolved.Reachability),
+		LocalOnly:      resolved.Primary != nil && resolved.Primary.LocalOnly,
+		LastSeenAt:     time.Now().UTC(),
+		Stale:          false,
+	}
 	if previous, err := r.Store.GetService(ctx, serviceKey); err == nil {
 		service.ProbeHistory = append(service.ProbeHistory, previous.ProbeHistory...)
-		service.LastProbeAt = previous.LastProbeAt
-		service.LastProbeStatus = previous.LastProbeStatus
-		service.LastError = previous.LastError
 	}
-	currentProbeError := ""
-	for _, record := range probeRecords {
-		service.ProbeHistory = appendProbe(service.ProbeHistory, record)
-		at := record.At
-		service.LastProbeAt = &at
-		service.LastProbeStatus = record.Status
-		if record.Error != "" {
-			currentProbeError = record.Error
-		}
-	}
-	if len(probeRecords) > 0 {
-		service.LastError = currentProbeError
-	}
-	if override != (store.Override{}) {
-		service = r.applyOverride(service, override)
-	}
+	applyProbeRecords(&service, probeRecords)
 	if resolved.Primary != nil {
 		service.IconURL = resolved.Primary.IconURL
 	}
-	return service, true
+	if resolved.InvalidReason != "" {
+		service.LastError = resolved.InvalidReason
+	}
+	return r.applyOverride(service, override), true
+}
+
+// A failed secondary port should not replace the primary HTTP status on a card.
+func applyProbeRecords(service *store.Service, records []store.ProbeRecord) {
+	if len(records) == 0 {
+		return
+	}
+	service.LastError = ""
+	summary := records[0]
+	for _, record := range records {
+		if record.URL == service.PrimaryURL || (service.PrimaryURL == "" && record.At.After(summary.At)) {
+			summary = record
+		}
+		if record.Error != "" {
+			service.LastError = record.Error
+		}
+		service.ProbeHistory = appendProbe(service.ProbeHistory, record)
+	}
+	service.LastProbeAt = &summary.At
+	service.LastProbeStatus = summary.Status
 }
 
 func appendProbe(history []store.ProbeRecord, record store.ProbeRecord) []store.ProbeRecord {
+	for _, prior := range history {
+		if prior.URL == record.URL && prior.At.Equal(record.At) {
+			return history
+		}
+	}
 	history = append(history, record)
+	sort.SliceStable(history, func(i, j int) bool { return history[i].At.Before(history[j].At) })
 	if len(history) > 3 {
 		history = history[len(history)-3:]
 	}
@@ -227,13 +274,14 @@ func (r *Reconciler) probeResolved(ctx context.Context, link *links.Link, skip b
 		record.Status = "skipped (localhost)"
 		return record
 	}
+	key := probeKey{link.URL, probeHostForLink(link)}
 	r.probeMu.Lock()
-	cached, ok := r.probeCache[link.URL]
+	cached, ok := r.probeCache[key]
 	r.probeMu.Unlock()
 	if ok && time.Since(cached.At) < 30*time.Second {
-		link.Reachability = cached.Reachability
-		record.Status, record.Title, record.IconURL, record.Reachability, record.Error = cached.Status, cached.Title, cached.IconURL, string(cached.Reachability), cached.Error
-		return record
+		link.Reachability = links.Reachability(cached.Reachability)
+		link.URL = cached.URL
+		return cached
 	}
 	r.probeSem <- struct{}{}
 	defer func() { <-r.probeSem }()
@@ -249,8 +297,12 @@ func (r *Reconciler) probeResolved(ctx context.Context, link *links.Link, skip b
 		probeURL.Scheme = "https"
 		result = r.Prober.Probe(ctx, probeURL.String())
 	}
+	if result.Reachable && probeURL.Scheme != parsed.Scheme {
+		parsed.Scheme = probeURL.Scheme
+		link.URL = parsed.String()
+		record.URL = link.URL
+	}
 	result.IconURL = rebaseIconURL(result.IconURL, probeURL.String(), link.URL)
-	cached = cachedProbe{At: time.Now().UTC(), Status: result.Status, Title: result.Title, IconURL: result.IconURL, Reachability: links.ReachabilityUnconfirmed}
 	if result.Reachable {
 		switch {
 		case result.StatusCode == 401 || result.StatusCode == 403:
@@ -260,18 +312,19 @@ func (r *Reconciler) probeResolved(ctx context.Context, link *links.Link, skip b
 		default:
 			link.Reachability = links.ReachabilityReachable
 		}
-		cached.Reachability = link.Reachability
 		record.Reachability = string(link.Reachability)
 		record.Status = result.Status
 		record.Title = result.Title
 		record.IconURL = result.IconURL
 	} else {
 		record.Error = "probe failed"
-		cached.Error = record.Error
 		record.Status = "unconfirmed"
 	}
 	r.probeMu.Lock()
-	r.probeCache[link.URL] = cached
+	record.At = time.Now().UTC()
+	if ctx.Err() == nil {
+		r.probeCache[key] = record
+	}
 	r.probeMu.Unlock()
 	return record
 }
@@ -301,7 +354,7 @@ func (r *Reconciler) ProbeService(ctx context.Context, key string) (store.Servic
 		r.Prober = probe.New(r.Config.ProbeTimeout)
 	}
 	if r.probeCache == nil {
-		r.probeCache = make(map[string]cachedProbe)
+		r.probeCache = make(map[probeKey]store.ProbeRecord)
 	}
 	if r.probeSem == nil {
 		r.probeSem = make(chan struct{}, 8)
@@ -316,30 +369,25 @@ func (r *Reconciler) ProbeService(ctx context.Context, key string) (store.Servic
 			return service, err
 		}
 	}
-	currentProbeError := ""
-	probed := false
+	var records []store.ProbeRecord
 	skipProbe := r.tabSkipsProbe(ctx, service.ServiceType)
 	for i := range serviceLinks {
 		if serviceLinks[i].Source != links.SourcePublishedPort || serviceLinks[i].URL == "" || serviceLinks[i].LocalOnly {
 			continue
 		}
-		probed = true
+
 		r.probeMu.Lock()
-		delete(r.probeCache, serviceLinks[i].URL)
+		// Retry from the configured scheme even after an HTTPS fallback.
+		serviceLinks[i].URL = links.MakePublishedURL(r.Config.PublicScheme, r.Config.PublicHost, serviceLinks[i].HostPort)
+		delete(r.probeCache, probeKey{serviceLinks[i].URL, probeHostForLink(&serviceLinks[i])})
 		r.probeMu.Unlock()
 		record := r.probeResolved(ctx, &serviceLinks[i], skipProbe)
 		serviceLinks[i].PageTitle = record.Title
 		serviceLinks[i].IconURL = record.IconURL
-		service.ProbeHistory = appendProbe(service.ProbeHistory, record)
-		at := record.At
-		service.LastProbeAt = &at
-		service.LastProbeStatus = record.Status
-		if record.Error != "" {
-			currentProbeError = record.Error
-		}
+		records = append(records, record)
 	}
-	if probed {
-		service.LastError = currentProbeError
+	if len(records) == 0 {
+		return service, nil
 	}
 	service.Links, _ = json.Marshal(serviceLinks)
 	if service.LinkSource == string(links.SourcePublishedPort) || service.LinkSource == "" {
@@ -350,11 +398,13 @@ func (r *Reconciler) ProbeService(ctx context.Context, key string) (store.Servic
 		service.PageTitle = primaryPageTitle(resolved.Primary)
 		service.LinkSource = primarySource(resolved.Primary)
 		service.Reachability = string(resolved.Reachability)
+		service.IconURL = ""
 		if resolved.Primary != nil {
 			service.IconURL = resolved.Primary.IconURL
 		}
 	}
-	service.Stale = false
+
+	applyProbeRecords(&service, records)
 	if err := r.Store.UpsertServices(ctx, []store.Service{service}); err != nil {
 		return service, err
 	}
@@ -384,6 +434,9 @@ func (r *Reconciler) applyOverride(service store.Service, override store.Overrid
 }
 
 func choosePrimary(result *links.ResolveResult) {
+	if result.InvalidReason != "" {
+		return
+	}
 	if result.Primary != nil && result.Primary.Source != links.SourcePublishedPort {
 		return
 	}
@@ -492,7 +545,16 @@ func (r *Reconciler) Loop(ctx context.Context) {
 	}
 }
 func (r *Reconciler) Status() (time.Time, string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.statusMu.RLock()
+	defer r.statusMu.RUnlock()
 	return r.LastSuccess, r.LastError
+}
+
+func (r *Reconciler) setStatus(message string, success bool) {
+	r.statusMu.Lock()
+	defer r.statusMu.Unlock()
+	r.LastError = message
+	if success {
+		r.LastSuccess = time.Now().UTC()
+	}
 }
